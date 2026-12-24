@@ -11,6 +11,7 @@
 # Required environment (export in ~/.bashrc on fep, or prefix the sbatch call):
 #   BRIGHT_DATA_ROOT   shared path holding pre-event/ post-event/ target/
 #   BRIGHT_SIF         path to bright.sif   (default: ~/bright.sif)
+#   XBD_DATA_ROOT      xBD folder with train/ (only for runs with aux.xbd_batch_size > 0)
 #
 # Always runs train.py with --resume: a fresh run starts from scratch, an interrupted
 # one continues from checkpoints/<run>/last.pth. If the time limit approaches, SLURM's
@@ -45,6 +46,13 @@ LOCAL="${TMPDIR:-/tmp}/${USER}_bright_${SLURM_JOB_ID:-$$}"
 cleanup() { [ -d "$LOCAL" ] && rm -rf "$LOCAL" && echo "removed staged data $LOCAL"; }
 trap cleanup EXIT
 need_kb=$(( 23 * 1024 * 1024 ))
+# xBD (optical-only batches for the building head), only when this run asks for it
+XBD=""
+if [[ " $* " =~ aux\.xbd_batch_size=[1-9] ]]; then
+    XBD_SRC="${XBD_DATA_ROOT:?this run uses xBD: set XBD_DATA_ROOT to the folder holding train/}"
+    XBD="$XBD_SRC"
+    need_kb=$(( 37 * 1024 * 1024 ))   # + pre-disaster files of train and tier3
+fi
 free_kb=$(df -Pk "$(dirname "$LOCAL")" | awk 'NR==2{print $4}')
 if [ "${BRIGHT_NO_STAGE:-0}" != "1" ] && [ "${free_kb:-0}" -gt "$need_kb" ]; then
     echo "staging data to $LOCAL ..."; t0=$(date +%s)
@@ -53,6 +61,14 @@ if [ "${BRIGHT_NO_STAGE:-0}" != "1" ] && [ "${free_kb:-0}" -gt "$need_kb" ]; the
         DATA="$LOCAL"; echo "staged in $(( $(date +%s) - t0 ))s"
     else
         echo "WARNING: staging failed, reading from shared storage"
+    fi
+    if [ -n "$XBD" ]; then
+        if rsync -am --include='*/' --include='index.csv' --include='*_pre_disaster.png' \
+                 --include='*_pre_disaster_target.png' --exclude='*' "$XBD_SRC"/ "$LOCAL/xbd"/; then
+            XBD="$LOCAL/xbd"; echo "staged xBD"
+        else
+            echo "WARNING: staging xBD failed, reading it from shared storage"
+        fi
     fi
 else
     echo "WARNING: not staging (free ${free_kb:-?} KB on $(dirname "$LOCAL")), reading from shared storage"
@@ -68,8 +84,11 @@ elif [ -n "$(git -C "$REPO" status --porcelain --untracked-files=no)" ]; then GI
 else GIT_DIRTY=0; fi
 echo "code: ${GIT_BRANCH:-?} ${GIT_COMMIT:-unknown} (dirty=${GIT_DIRTY:-?})"
 
+XBD_ARGS=()
+[ -n "$XBD" ] && XBD_ARGS=(--bind "$XBD" --env XBD_DATA_ROOT="$XBD")
+
 run_py() {
-    exec apptainer exec --nv --bind "$REPO" --bind "$DATA" --bind "$SRC_DATA" \
+    exec apptainer exec --nv --bind "$REPO" --bind "$DATA" --bind "$SRC_DATA" "${XBD_ARGS[@]}" \
         --env BRIGHT_DATA_ROOT="$DATA" --env BRIGHT_GIT_COMMIT="$GIT_COMMIT" \
         --env BRIGHT_GIT_BRANCH="$GIT_BRANCH" --env BRIGHT_GIT_DIRTY="$GIT_DIRTY" \
         "$SIF" python "$@"

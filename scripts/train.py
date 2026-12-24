@@ -36,8 +36,10 @@ import torch  # noqa: E402
 from architecture import build_model  # noqa: E402
 from src.config import DataConfig, TrainConfig, load_config  # noqa: E402
 from src.dataset import BrightDataset, build_loader  # noqa: E402
-from src.engine import AMP_DTYPES, evaluate, train_one_epoch, use_channels_last  # noqa: E402
+from src.engine import (AMP_DTYPES, BuildingAux, evaluate, evaluate_building_head,  # noqa: E402
+                        train_one_epoch, use_channels_last)
 from src.losses import segmentation_loss  # noqa: E402
+from src.xbd import XbdBuildings, build_xbd_loader  # noqa: E402
 from src.utils import (get_device, git_info, load_checkpoint, machine_info, make_run_dirs,  # noqa: E402
                        rng_state, save_checkpoint, seed_worker, set_rng_state, set_seed)
 
@@ -125,6 +127,16 @@ def main():
     samples_per_epoch = steps_per_epoch * cfg.train_batch_size
     epochs = math.ceil(cfg.max_samples / samples_per_epoch) if cfg.max_samples > 0 else cfg.epochs
 
+    aux = None
+    if cfg.building_head:
+        xbd_loader = None
+        if cfg.xbd_batch_size > 0:
+            xbd = XbdBuildings(cfg.xbd_root, cfg.xbd_sets, cfg.xbd_exclude, train_dcfg)
+            print(xbd.summary(), flush=True)
+            xbd_loader = build_xbd_loader(xbd, cfg.xbd_batch_size, len(train_loader), cfg.seed,
+                                          num_workers=(cfg.num_workers + 1) // 2, pin_memory=cfg.pin_memory)
+        aux = BuildingAux(cfg.aux_weight, xbd_loader)
+
     model, forward_fn = build_model(cfg)
     model = model.to(device)
     if cfg.channels_last and device.type == "cuda":
@@ -170,6 +182,8 @@ def main():
     csv_path = results_dir / "metrics.csv"
     fields = ["epoch", "train_loss", "val_miou", "val_event_miou"] + [f"val_iou_{n}" for n in CLASS_NAMES] + \
              ["val_loc_f1", "val_clf_f1", "val_oa", "epoch_time_s", "samples_per_s", "data_wait_frac"]
+    if aux is not None:
+        fields += ["train_building_loss", "train_xbd_loss", "val_building_head_f1"]
     if not csv_path.exists() or start_epoch == 1:
         with open(csv_path, "w", newline="") as f:
             csv.writer(f).writerow(fields)
@@ -180,12 +194,14 @@ def main():
 
     for epoch in range(start_epoch, epochs + 1):
         t0, timing = time.time(), {}
+        if aux is not None and aux.xbd_loader is not None:
+            aux.xbd_loader.sampler.set_epoch(epoch)
         train_loss = train_one_epoch(model, train_loader, optimizer, device, loss_fn,
                                      forward_fn, scaler=scaler,
                                      max_steps=cfg.max_steps or None,
                                      ignore_index=train_dcfg.ignore_index,
                                      desc=f"epoch {epoch}/{epochs}", amp_dtype=amp_dtype,
-                                     should_stop=lambda: _STOP, disable_pbar=quiet, timing=timing)
+                                     should_stop=lambda: _STOP, disable_pbar=quiet, timing=timing, aux=aux)
         if train_loss is None:  # stopped mid-epoch: last.pth still holds epoch-1
             print(f"stopped during epoch {epoch}; rerun with --resume to continue", flush=True)
             sys.exit(EXIT_STOPPED)
@@ -196,6 +212,13 @@ def main():
         msg = (f"[epoch {epoch}/{epochs}] train_loss={train_loss:.4f} "
                f"{row['samples_per_s']} samples/s data-wait {100 * float(row['data_wait_frac']):.0f}%")
 
+        if aux is not None:
+            row["train_building_loss"] = f"{timing['building_loss']:.5f}"
+            msg += f" building_loss={timing['building_loss']:.4f}"
+            if timing["xbd_loss"] is not None:
+                row["train_xbd_loss"] = f"{timing['xbd_loss']:.5f}"
+                msg += f" xbd_loss={timing['xbd_loss']:.4f}"
+
         if epoch % cfg.val_every == 0 or epoch == epochs:
             m = evaluate(model, val_loader, device, forward_fn, cfg.num_classes,
                          cfg.eval_tile_size, desc="val", limit=cfg.eval_limit, disable_pbar=quiet)
@@ -204,6 +227,11 @@ def main():
                         "val_oa": f"{m['oa']:.5f}"})
             row.update({f"val_iou_{n}": f"{v:.5f}" for n, v in zip(CLASS_NAMES, m["iou_per_class"])})
             msg += f" | val {fmt_metrics(m)}"
+            if aux is not None:
+                head_f1 = evaluate_building_head(model, val_loader, device, cfg.eval_tile_size,
+                                                 cfg.eval_limit, disable_pbar=quiet)
+                row["val_building_head_f1"] = f"{head_f1:.5f}"
+                msg += f" | building head F1={100 * head_f1:.2f}"
             if m["miou"] > best_miou:
                 best_miou, best_epoch = m["miou"], epoch
                 save_checkpoint(best_path, model, optimizer, epoch, best_miou,

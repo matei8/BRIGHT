@@ -9,6 +9,7 @@ from pathlib import Path
 # Environment variable that, when set, overrides [data].dataset_root. Keeps personal
 # data paths out of git and lets a cluster job point at a node-local copy.
 DATA_ROOT_ENV = "BRIGHT_DATA_ROOT"
+XBD_ROOT_ENV = "XBD_DATA_ROOT"  # same for [aux].xbd_root
 
 
 # --------------------------- layered config loading ---------------------------
@@ -64,7 +65,8 @@ def load_config(base: str | Path, env: str | Path | None = None,
       1. ``base``      — the experiment definition (config/baseline.toml), same everywhere.
       2. ``env``       — machine profile: a name (``local`` -> ``config/env/local.toml``)
                          or a path to a TOML file. Only machine-specific keys belong here.
-      3. ``$BRIGHT_DATA_ROOT`` — overrides ``data.dataset_root`` if set.
+      3. ``$BRIGHT_DATA_ROOT`` / ``$XBD_DATA_ROOT`` — override ``data.dataset_root`` /
+                         ``aux.xbd_root`` if set.
       4. ``overrides`` — ``key=value`` strings from the command line (``--set``).
 
     Relative paths are resolved against the codebase root (the parent of ``config/``);
@@ -83,6 +85,8 @@ def load_config(base: str | Path, env: str | Path | None = None,
 
     if os.environ.get(DATA_ROOT_ENV):
         cfg.setdefault("data", {})["dataset_root"] = os.environ[DATA_ROOT_ENV]
+    if os.environ.get(XBD_ROOT_ENV):
+        cfg.setdefault("aux", {})["xbd_root"] = os.environ[XBD_ROOT_ENV]
 
     for s in overrides or []:
         _apply_set(cfg, s)
@@ -178,10 +182,20 @@ class TrainConfig:
     channels_last: bool        # NHWC memory format (tensor-core GPUs)
     num_workers: int
     pin_memory: bool
+    # [aux] building head on the optical encoder (training only)
+    building_head: bool = False
+    aux_weight: float = 0.4
+    xbd_batch_size: int = 0    # xBD tiles per step (0 = BRIGHT labels only)
+    xbd_root: str = ""
+    xbd_sets: tuple = ()
+    xbd_exclude: tuple = ()
 
     @classmethod
     def from_dict(cls, raw: dict) -> "TrainConfig":
-        t, r = raw["train"], raw.get("runtime", {})
+        t, r, a = raw["train"], raw.get("runtime", {}), raw.get("aux", {})
+        building_head, xbd_batch_size = bool(a.get("building_head", False)), int(a.get("xbd_batch_size", 0))
+        if xbd_batch_size > 0 and not building_head:
+            raise ValueError("aux.xbd_batch_size > 0 needs aux.building_head = true")
         amp = r.get("amp", "fp16")
         if isinstance(amp, bool):  # backward compatible: true -> fp16, false -> none
             amp = "fp16" if amp else "none"
@@ -209,6 +223,12 @@ class TrainConfig:
             channels_last=bool(r.get("channels_last", False)),
             num_workers=int(r.get("num_workers", 0)),
             pin_memory=bool(r.get("pin_memory", True)),
+            building_head=building_head,
+            aux_weight=float(a.get("weight", 0.4)),
+            xbd_batch_size=xbd_batch_size,
+            xbd_root=resolve_path(raw, a["xbd_root"]) if xbd_batch_size > 0 else "",
+            xbd_sets=tuple(a.get("xbd_sets", ())),
+            xbd_exclude=tuple(a.get("xbd_exclude", ())),
         )
 
     @classmethod

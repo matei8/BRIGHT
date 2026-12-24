@@ -118,6 +118,35 @@ Metrics follow the official repo (ported code, checked numerically against it): 
 **mIoU** (main), **event-level mIoU** (mean over the 14 events), **F1_loc**, **F1_clf**, OA,
 per-class IoU. Model selection uses **val only**; test is evaluated once at the end.
 
+## Auxiliary building head (variant B + aux)
+
+Variant B can train a second, optical-only head that segments buildings. It shares the optical
+encoder and gives it a direct localization signal; it is ignored at test time, so the damage
+prediction and all metrics work exactly as for B. Everything is off by default (`[aux]` in
+`config/baseline.toml`).
+
+| run | what it adds to B | flags |
+|---|---|---|
+| `b_aux_loc` | building loss on BRIGHT's own labels | `--set train.model=two_stream --set aux.building_head=true` |
+| `b_aux_xbd` | the same + 8 xBD tiles per step | the above and `--set aux.xbd_batch_size=8` |
+
+`loss = damage + 0.4 * building`. With xBD the building term is the average of the BRIGHT and the
+xBD loss, so its total weight is the same in both runs. xBD batches do not update the BatchNorm
+running statistics (evaluation is on BRIGHT).
+
+**xBD setup** (once per machine; [xview2.org](https://xview2.org), CC BY-NC-SA 4.0, everyone
+downloads their own copy). Only the pre-disaster files are used:
+
+```bash
+tar xzf <train archive> --wildcards '*_pre_disaster*'     # -> train/{images,labels,targets}
+python scripts/prepare_xbd.py --root /path/to/xBD         # writes train/index.csv, checks masks
+export XBD_DATA_ROOT=/path/to/xBD
+```
+
+`hurricane-matthew` is excluded by default: its tiles overlap 70 of the 73 tiles of BRIGHT's
+`haiti-earthquake` (all 15 test tiles). `metrics.csv` gets three extra columns (`train_building_loss`,
+`train_xbd_loss`, `val_building_head_f1`).
+
 ## Running on the cluster (fep, A100 / H100)
 
 One-time setup on fep:

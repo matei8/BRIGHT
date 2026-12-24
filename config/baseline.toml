@@ -52,6 +52,17 @@ num_classes = 4
 in_channels = 4
 val_every = 10         # validate every N epochs; best.pth = best val mIoU
 
+# Auxiliary building head on the optical encoder (variant B only). Training only: the damage
+# prediction does not use it. Off = plain variant A / B.
+[aux]
+building_head = false
+weight = 0.4                 # total weight of the building loss, added to the damage loss
+# Extra optical-only batches from xBD (pre-disaster images) for the building head.
+xbd_batch_size = 0           # tiles added to every step; 0 = BRIGHT labels only
+xbd_root = "../dataset/xBD"  # holds train/ (and tier3/); override with $XBD_DATA_ROOT
+xbd_sets = ["train"]         # which xBD archives to use, e.g. ["train", "tier3"]
+xbd_exclude = ["hurricane-matthew"]  # southwest Haiti: overlaps 70 of BRIGHT's 73 haiti-earthquake tiles, incl. all 15 test tiles
+
 [runtime]
 amp = "fp16"           # "none" | "fp16" (GradScaler) | "bf16" — training only, eval stays fp32
 deterministic = true   # cuDNN deterministic kernels (reproducible; no measurable cost on H100)

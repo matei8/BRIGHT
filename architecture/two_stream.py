@@ -10,6 +10,10 @@ as the variant-A U-Net (~31M vs. 13.8M originally) and A vs. B compares fusion, 
 * Fusion: the two feature maps are concatenated at every resolution -> [96, ..., 1536].
 * U-Net decoder with transpose-conv upsampling and skip connections, 1x1 classifier.
 
+* Optional auxiliary building head (``building_head=True``): a light decoder on the optical
+  features only, building / not building. It is used in training to give the optical encoder a
+  direct localization signal; the damage prediction never depends on it.
+
 Input H and W must be divisible by 16 (512, 640 and 1024 all qualify).
 """
 
@@ -88,15 +92,45 @@ class FusionDecoder(nn.Module):
         return self.classifier(x)
 
 
+class BuildingHead(nn.Module):
+    """Auxiliary head: optical features -> building / not building logits (2 classes).
+
+    Deliberately small (top-down sum of 1x1 projections, ~0.13M parameters), so the work of
+    recognizing buildings has to be done by the shared optical encoder, not by the head.
+    """
+
+    def __init__(self, channels=(48, 96, 192, 384, 768), width=64):
+        super().__init__()
+        self.lateral = nn.ModuleList([nn.Conv2d(c, width, 1) for c in channels])
+        self.smooth = nn.Sequential(
+            nn.Conv2d(width, width, 3, padding=1, bias=False), nn.BatchNorm2d(width), nn.ReLU(inplace=True))
+        self.classifier = nn.Conv2d(width, 2, kernel_size=1)
+
+    def forward(self, features):
+        x = self.lateral[-1](features[-1])
+        for lateral, f in zip(reversed(self.lateral[:-1]), reversed(features[:-1])):
+            x = F.interpolate(x, size=f.shape[2:], mode="nearest") + lateral(f)
+        return self.classifier(self.smooth(x))
+
+
 class TwoStreamFusionNet(nn.Module):
-    def __init__(self, num_classes=4):
+    def __init__(self, num_classes=4, building_head=False):
         super().__init__()
         self.optical_encoder = Encoder(in_channels=3)
         self.sar_encoder = Encoder(in_channels=1)
         self.decoder = FusionDecoder(num_classes=num_classes)
+        # created last: with the same seed, all other weights start identical to variant B
+        self.building_head = BuildingHead() if building_head else None
 
-    def forward(self, optical, sar):
+    def forward_building(self, optical):
+        """Building logits from RGB alone (used for the external, optical-only dataset)."""
+        return self.building_head(self.optical_encoder(optical))
+
+    def forward(self, optical, sar, with_building=False):
         optical_features = self.optical_encoder(optical)
         sar_features = self.sar_encoder(sar)
         fused_features = [torch.cat([o, s], dim=1) for o, s in zip(optical_features, sar_features)]
-        return self.decoder(fused_features)
+        logits = self.decoder(fused_features)
+        if with_building:
+            return logits, self.building_head(optical_features)
+        return logits

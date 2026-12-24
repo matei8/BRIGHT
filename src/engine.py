@@ -17,9 +17,12 @@ the official infer_UNet.py) and the per-event / per-disaster-type breakdown.
 from __future__ import annotations
 
 import time
+from contextlib import contextmanager
+from dataclasses import dataclass
 
 import numpy as np
 import torch
+import torch.nn as nn
 from tqdm import tqdm
 
 from .metrics import DISASTER_TYPES, EVENTS, Evaluator, GroupEvaluator
@@ -50,28 +53,70 @@ def two_stream_forward(model, optical, sar):
     return model(to_model_format(model, optical), to_model_format(model, sar))
 
 
+def two_stream_aux_forward(model, optical, sar):
+    """Variant B with the auxiliary head: (damage logits, building logits)."""
+    return model(to_model_format(model, optical), to_model_format(model, sar), with_building=True)
+
+
+@contextmanager
+def frozen_bn_stats(model):
+    """Inside this block BatchNorm still normalizes with the current batch, but its running
+    mean/var are left untouched. Used for xBD batches: evaluation on BRIGHT relies on the
+    running statistics, so they must describe BRIGHT only."""
+    bns = [m for m in model.modules() if isinstance(m, nn.modules.batchnorm._BatchNorm)]
+    momenta = [m.momentum for m in bns]
+    for m in bns:
+        m.momentum = 0.0
+    try:
+        yield
+    finally:
+        for m, mom in zip(bns, momenta):
+            m.momentum = mom
+
+
+@dataclass
+class BuildingAux:
+    """Auxiliary building task for ``train_one_epoch``.
+
+    loss = damage loss + weight * building loss. Without ``xbd_loader`` the building loss comes
+    from BRIGHT's own labels; with it, it is the average of the BRIGHT and the xBD building loss,
+    so the total weight of the auxiliary task is the same in both experiments.
+    """
+
+    weight: float
+    xbd_loader: object = None   # yields (optical, building mask); at least one batch per step
+
+
 AMP_DTYPES = {"fp16": torch.float16, "bf16": torch.bfloat16}
 
 
 def train_one_epoch(model, loader, optimizer, device, loss_fn, forward_fn=early_fusion_forward,
                     scaler=None, max_steps=None, ignore_index=255, desc="train", amp_dtype=None,
-                    should_stop=None, disable_pbar=False, timing=None):
+                    should_stop=None, disable_pbar=False, timing=None, aux=None):
     """One pass over ``loader``. Mixed precision: pass ``amp_dtype`` (fp16 needs a
     ``scaler``, bf16 does not). ``should_stop()`` is polled every step (SLURM SIGTERM);
     when it returns True the epoch is abandoned and ``None`` is returned. If a
     ``timing`` dict is given, it receives 'steps', 'seconds' and 'data_wait' (time spent
-    waiting for the DataLoader -- high means the input pipeline is the bottleneck)."""
+    waiting for the DataLoader -- high means the input pipeline is the bottleneck).
+    ``aux`` (a ``BuildingAux``) adds the building head's loss; the returned loss is always the
+    damage loss alone, and 'building_loss' / 'xbd_loss' (unweighted) are added to ``timing``."""
     model.train()
     if amp_dtype is None and scaler is not None:  # backward compatible: scaler => fp16
         amp_dtype = torch.float16
     use_amp = amp_dtype is not None and device.type == "cuda"
     total, n = 0.0, 0
+    total_building, total_xbd = 0.0, 0.0
+    xbd_iter = iter(aux.xbd_loader) if aux is not None and aux.xbd_loader is not None else None
+    bright_weight = 0.0 if aux is None else aux.weight * (0.5 if xbd_iter is not None else 1.0)
+
+    def backward(loss):
+        (scaler.scale(loss) if scaler is not None else loss).backward()
 
     pbar = tqdm(loader, desc=desc, leave=False, total=min(max_steps, len(loader)) if max_steps else len(loader),
                 disable=disable_pbar)
     t_start = t_fetch = time.time()
     data_wait = 0.0
-    for step, (optical, sar, _loc, clf, _names) in enumerate(pbar):
+    for step, (optical, sar, loc, clf, _names) in enumerate(pbar):
         data_wait += time.time() - t_fetch
         if max_steps and step >= max_steps:
             break
@@ -86,15 +131,33 @@ def train_one_epoch(model, loader, optimizer, device, loss_fn, forward_fn=early_
 
         optimizer.zero_grad(set_to_none=True)
         with torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
-            logits = forward_fn(model, optical, sar)
+            if aux is None:
+                logits = forward_fn(model, optical, sar)
+            else:
+                logits, building_logits = two_stream_aux_forward(model, optical, sar)
         loss = loss_fn(logits, clf)  # computed in fp32 inside the loss
 
+        if aux is None:
+            backward(loss)
+        else:
+            building_loss = loss_fn(building_logits, loc.to(device, non_blocking=True).long())
+            backward(loss + bright_weight * building_loss)
+            total_building += building_loss.item()
+        if xbd_iter is not None:  # second backward: gradients add up, peak memory does not
+            t_xbd = time.time()
+            xbd_optical, xbd_mask = next(xbd_iter)
+            data_wait += time.time() - t_xbd
+            xbd_optical = to_model_format(model, xbd_optical.to(device, non_blocking=True))
+            with frozen_bn_stats(model), torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
+                xbd_logits = model.forward_building(xbd_optical)
+            xbd_loss = loss_fn(xbd_logits, xbd_mask.to(device, non_blocking=True).long())
+            backward((aux.weight - bright_weight) * xbd_loss)
+            total_xbd += xbd_loss.item()
+
         if scaler is not None:
-            scaler.scale(loss).backward()
             scaler.step(optimizer)
             scaler.update()
         else:
-            loss.backward()
             optimizer.step()
 
         total += loss.item()
@@ -104,6 +167,9 @@ def train_one_epoch(model, loader, optimizer, device, loss_fn, forward_fn=early_
 
     if timing is not None:
         timing.update(steps=n, seconds=time.time() - t_start, data_wait=data_wait)
+        if aux is not None:
+            timing["building_loss"] = total_building / max(n, 1)
+            timing["xbd_loss"] = total_xbd / max(n, 1) if xbd_iter is not None else None
 
     return total / max(n, 1)
 
@@ -130,6 +196,26 @@ def predict_tiled(model, optical, sar, forward_fn=early_fusion_forward, tile=512
             s = sar[:, :, y:y + tile, x:x + tile]
             pred[:, y:y + tile, x:x + tile] = forward_fn(model, o, s).argmax(dim=1)
     return pred
+
+
+@torch.no_grad()
+def evaluate_building_head(model, loader, device, tile=512, limit=0, disable_pbar=False):
+    """Building F1 of the auxiliary head (RGB only) on BRIGHT tiles: a check that the head
+    learns, not a reported result (F1_loc of the damage output is the reported one)."""
+    was_training = model.training
+    model.eval()
+    ev, seen = Evaluator(2), 0
+    for optical, _sar, loc, _clf, names in tqdm(loader, desc="building head", leave=False, disable=disable_pbar):
+        optical = optical.to(device, non_blocking=True)
+        pred = predict_tiled(model, optical, optical,
+                             lambda m, o, _s: m.forward_building(to_model_format(m, o)), tile)
+        ev.add_batch(loc.numpy(), pred.cpu().numpy())
+        seen += len(names)
+        if limit and seen >= limit:
+            break
+    model.train(was_training)
+    with np.errstate(invalid="ignore"):
+        return float(np.nan_to_num(ev.Pixel_F1_score()))  # nothing predicted as building -> 0
 
 
 @torch.no_grad()
