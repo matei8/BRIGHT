@@ -185,6 +185,9 @@ class TrainConfig:
     # [aux] building head on the optical encoder (training only)
     building_head: bool = False
     aux_weight: float = 0.4
+    distance: bool = False     # the head also predicts the distance to the building outline
+    distance_weight: float = 1.0
+    distance_to_decoder: bool = True  # ... and the damage decoder's last layer reads it
     xbd_batch_size: int = 0    # xBD tiles per step (0 = BRIGHT labels only)
     xbd_root: str = ""
     xbd_sets: tuple = ()
@@ -196,6 +199,8 @@ class TrainConfig:
         building_head, xbd_batch_size = bool(a.get("building_head", False)), int(a.get("xbd_batch_size", 0))
         if xbd_batch_size > 0 and not building_head:
             raise ValueError("aux.xbd_batch_size > 0 needs aux.building_head = true")
+        if a.get("distance", False) and not building_head:
+            raise ValueError("aux.distance = true needs aux.building_head = true")
         amp = r.get("amp", "fp16")
         if isinstance(amp, bool):  # backward compatible: true -> fp16, false -> none
             amp = "fp16" if amp else "none"
@@ -225,6 +230,9 @@ class TrainConfig:
             pin_memory=bool(r.get("pin_memory", True)),
             building_head=building_head,
             aux_weight=float(a.get("weight", 0.4)),
+            distance=bool(a.get("distance", False)),
+            distance_weight=float(a.get("distance_weight", 1.0)),
+            distance_to_decoder=bool(a.get("distance_to_decoder", True)),
             xbd_batch_size=xbd_batch_size,
             xbd_root=resolve_path(raw, a["xbd_root"]) if xbd_batch_size > 0 else "",
             xbd_sets=tuple(a.get("xbd_sets", ())),

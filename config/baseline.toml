@@ -52,11 +52,15 @@ num_classes = 4
 in_channels = 4
 val_every = 10         # validate every N epochs; best.pth = best val mIoU
 
-# Auxiliary building head on the optical encoder (variant B only). Training only: the damage
-# prediction does not use it. Off = plain variant A / B.
+# Auxiliary building head on the optical encoder (variant B only). Training only, unless
+# distance_to_decoder is used. Off = plain variant A / B.
 [aux]
 building_head = false
 weight = 0.4                 # total weight of the building loss, added to the damage loss
+# Second output of the head: signed distance to the building outline (needs building_head).
+distance = false
+distance_weight = 1.0        # total weight of the distance loss (split over BRIGHT / xBD like the building loss)
+distance_to_decoder = true   # the last layer of the damage decoder reads the distance map (only if distance = true)
 # Extra optical-only batches from xBD (pre-disaster images) for the building head.
 xbd_batch_size = 0           # tiles added to every step; 0 = BRIGHT labels only
 xbd_root = "../dataset/xBD"  # holds train/ (and tier3/); override with $XBD_DATA_ROOT

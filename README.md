@@ -121,18 +121,27 @@ per-class IoU. Model selection uses **val only**; test is evaluated once at the 
 ## Auxiliary building head (variant B + aux)
 
 Variant B can train a second, optical-only head that segments buildings. It shares the optical
-encoder and gives it a direct localization signal; it is ignored at test time, so the damage
-prediction and all metrics work exactly as for B. Everything is off by default (`[aux]` in
+encoder and gives it a direct localization signal; it is ignored at test time (except with
+`aux.distance`, below), so the damage prediction and all metrics work exactly as for B. Everything is off by default (`[aux]` in
 `config/baseline.toml`).
 
 | run | what it adds to B | flags |
 |---|---|---|
 | `b_aux_loc` | building loss on BRIGHT's own labels | `--set train.model=two_stream --set aux.building_head=true` |
 | `b_aux_xbd` | the same + 8 xBD tiles per step | the above and `--set aux.xbd_batch_size=8` |
+| `b_aux_dist` | the head also predicts the distance to the building outline | the above and `--set aux.distance=true` |
 
 `loss = damage + 0.4 * building`. With xBD the building term is the average of the BRIGHT and the
 xBD loss, so its total weight is the same in both runs. xBD batches do not update the BatchNorm
 running statistics (evaluation is on BRIGHT).
+
+**Distance output** (`aux.distance`, `src/distance.py`): signed distance to the outline in pixels
+(+ inside, - outside, cut off at 20), L1 loss with weight 1.0, learned from BRIGHT and xBD. The last
+layer of the damage decoder reads this map, so here the head **is** used at test time (+0.13M
+parameters). `--set aux.distance_to_decoder=false` trains the distance output without that connection.
+
+**Error analysis** (val split): `sbatch cluster/misses.slurm <runs>` (edges or whole buildings?) and
+`sbatch cluster/visual.slurm <runs>` (figures, shift check).
 
 **xBD setup** (once per machine; [xview2.org](https://xview2.org), CC BY-NC-SA 4.0, everyone
 downloads their own copy). Only the pre-disaster files are used:

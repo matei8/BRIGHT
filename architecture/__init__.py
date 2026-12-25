@@ -6,7 +6,8 @@ variant. Select with ``train.model`` in the config (``--set train.model=two_stre
 
     unet        variant A: one U-Net on the 4-channel stack (optical RGB + SAR), early fusion
     two_stream  variant B: separate optical / SAR encoders, features concatenated per level
-                (+ auxiliary building head on the optical stream if aux.building_head)
+                (+ auxiliary building head on the optical stream if aux.building_head,
+                 + its distance-to-outline output if aux.distance)
 """
 
 from src.engine import early_fusion_forward, two_stream_forward
@@ -23,5 +24,6 @@ def build_model(cfg):
     if cfg.model == "unet":
         return UNet(in_channels=cfg.in_channels, num_classes=cfg.num_classes), early_fusion_forward
     if cfg.model == "two_stream":
-        return TwoStreamFusionNet(cfg.num_classes, building_head=cfg.building_head), two_stream_forward
+        return TwoStreamFusionNet(cfg.num_classes, building_head=cfg.building_head, distance=cfg.distance,
+                                  distance_to_decoder=cfg.distance_to_decoder), two_stream_forward
     raise ValueError(f"train.model must be one of {MODELS}, got {cfg.model!r}")

@@ -25,6 +25,7 @@ import torch
 import torch.nn as nn
 from tqdm import tqdm
 
+from .distance import distance_loss
 from .metrics import DISASTER_TYPES, EVENTS, Evaluator, GroupEvaluator
 
 
@@ -54,7 +55,7 @@ def two_stream_forward(model, optical, sar):
 
 
 def two_stream_aux_forward(model, optical, sar):
-    """Variant B with the auxiliary head: (damage logits, building logits)."""
+    """Variant B with the auxiliary head: (damage logits, building logits, distance)."""
     return model(to_model_format(model, optical), to_model_format(model, sar), with_building=True)
 
 
@@ -80,10 +81,12 @@ class BuildingAux:
 
     loss = damage loss + weight * building loss. Without ``xbd_loader`` the building loss comes
     from BRIGHT's own labels; with it, it is the average of the BRIGHT and the xBD building loss,
-    so the total weight of the auxiliary task is the same in both experiments.
+    so the total weight of the auxiliary task is the same in both experiments. The distance loss
+    (only if the head has a distance output) is split in the same way.
     """
 
     weight: float
+    distance_weight: float = 0.0
     xbd_loader: object = None   # yields (optical, building mask); at least one batch per step
 
 
@@ -99,15 +102,17 @@ def train_one_epoch(model, loader, optimizer, device, loss_fn, forward_fn=early_
     ``timing`` dict is given, it receives 'steps', 'seconds' and 'data_wait' (time spent
     waiting for the DataLoader -- high means the input pipeline is the bottleneck).
     ``aux`` (a ``BuildingAux``) adds the building head's loss; the returned loss is always the
-    damage loss alone, and 'building_loss' / 'xbd_loss' (unweighted) are added to ``timing``."""
+    damage loss alone, and 'building_loss' / 'xbd_loss' (unweighted) are added to ``timing``
+    (and 'distance_loss' / 'xbd_distance_loss' if the head predicts distances)."""
     model.train()
     if amp_dtype is None and scaler is not None:  # backward compatible: scaler => fp16
         amp_dtype = torch.float16
     use_amp = amp_dtype is not None and device.type == "cuda"
     total, n = 0.0, 0
-    total_building, total_xbd = 0.0, 0.0
+    total_building, total_xbd, total_dist, total_xbd_dist = 0.0, 0.0, 0.0, 0.0
+    distance = None
     xbd_iter = iter(aux.xbd_loader) if aux is not None and aux.xbd_loader is not None else None
-    bright_weight = 0.0 if aux is None else aux.weight * (0.5 if xbd_iter is not None else 1.0)
+    share = 0.5 if xbd_iter is not None else 1.0  # BRIGHT's part of the auxiliary losses
 
     def backward(loss):
         (scaler.scale(loss) if scaler is not None else loss).backward()
@@ -134,14 +139,20 @@ def train_one_epoch(model, loader, optimizer, device, loss_fn, forward_fn=early_
             if aux is None:
                 logits = forward_fn(model, optical, sar)
             else:
-                logits, building_logits = two_stream_aux_forward(model, optical, sar)
+                logits, building_logits, distance = two_stream_aux_forward(model, optical, sar)
         loss = loss_fn(logits, clf)  # computed in fp32 inside the loss
 
         if aux is None:
             backward(loss)
         else:
-            building_loss = loss_fn(building_logits, loc.to(device, non_blocking=True).long())
-            backward(loss + bright_weight * building_loss)
+            loc = loc.to(device, non_blocking=True).long()
+            building_loss = loss_fn(building_logits, loc)
+            aux_loss = aux.weight * share * building_loss
+            if distance is not None:
+                dist_loss = distance_loss(distance, loc, ignore_index=ignore_index)
+                aux_loss = aux_loss + aux.distance_weight * share * dist_loss
+                total_dist += dist_loss.item()
+            backward(loss + aux_loss)
             total_building += building_loss.item()
         if xbd_iter is not None:  # second backward: gradients add up, peak memory does not
             t_xbd = time.time()
@@ -149,9 +160,15 @@ def train_one_epoch(model, loader, optimizer, device, loss_fn, forward_fn=early_
             data_wait += time.time() - t_xbd
             xbd_optical = to_model_format(model, xbd_optical.to(device, non_blocking=True))
             with frozen_bn_stats(model), torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
-                xbd_logits = model.forward_building(xbd_optical)
-            xbd_loss = loss_fn(xbd_logits, xbd_mask.to(device, non_blocking=True).long())
-            backward((aux.weight - bright_weight) * xbd_loss)
+                xbd_logits, xbd_distance = model.forward_building(xbd_optical)
+            xbd_mask = xbd_mask.to(device, non_blocking=True).long()
+            xbd_loss = loss_fn(xbd_logits, xbd_mask)
+            aux_loss = aux.weight * (1 - share) * xbd_loss
+            if xbd_distance is not None:
+                dist_loss = distance_loss(xbd_distance, xbd_mask, ignore_index=ignore_index)
+                aux_loss = aux_loss + aux.distance_weight * (1 - share) * dist_loss
+                total_xbd_dist += dist_loss.item()
+            backward(aux_loss)
             total_xbd += xbd_loss.item()
 
         if scaler is not None:
@@ -170,6 +187,9 @@ def train_one_epoch(model, loader, optimizer, device, loss_fn, forward_fn=early_
         if aux is not None:
             timing["building_loss"] = total_building / max(n, 1)
             timing["xbd_loss"] = total_xbd / max(n, 1) if xbd_iter is not None else None
+            if distance is not None:
+                timing["distance_loss"] = total_dist / max(n, 1)
+                timing["xbd_distance_loss"] = total_xbd_dist / max(n, 1) if xbd_iter is not None else None
 
     return total / max(n, 1)
 
@@ -208,7 +228,7 @@ def evaluate_building_head(model, loader, device, tile=512, limit=0, disable_pba
     for optical, _sar, loc, _clf, names in tqdm(loader, desc="building head", leave=False, disable=disable_pbar):
         optical = optical.to(device, non_blocking=True)
         pred = predict_tiled(model, optical, optical,
-                             lambda m, o, _s: m.forward_building(to_model_format(m, o)), tile)
+                             lambda m, o, _s: m.forward_building(to_model_format(m, o))[0], tile)
         ev.add_batch(loc.numpy(), pred.cpu().numpy())
         seen += len(names)
         if limit and seen >= limit:

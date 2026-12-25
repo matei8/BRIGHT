@@ -135,7 +135,7 @@ def main():
             print(xbd.summary(), flush=True)
             xbd_loader = build_xbd_loader(xbd, cfg.xbd_batch_size, len(train_loader), cfg.seed,
                                           num_workers=(cfg.num_workers + 1) // 2, pin_memory=cfg.pin_memory)
-        aux = BuildingAux(cfg.aux_weight, xbd_loader)
+        aux = BuildingAux(cfg.aux_weight, cfg.distance_weight, xbd_loader)
 
     model, forward_fn = build_model(cfg)
     model = model.to(device)
@@ -184,6 +184,8 @@ def main():
              ["val_loc_f1", "val_clf_f1", "val_oa", "epoch_time_s", "samples_per_s", "data_wait_frac"]
     if aux is not None:
         fields += ["train_building_loss", "train_xbd_loss", "val_building_head_f1"]
+        if cfg.distance:
+            fields += ["train_distance_loss", "train_xbd_distance_loss"]
     if not csv_path.exists() or start_epoch == 1:
         with open(csv_path, "w", newline="") as f:
             csv.writer(f).writerow(fields)
@@ -218,6 +220,11 @@ def main():
             if timing["xbd_loss"] is not None:
                 row["train_xbd_loss"] = f"{timing['xbd_loss']:.5f}"
                 msg += f" xbd_loss={timing['xbd_loss']:.4f}"
+
+            for key, name in (("distance_loss", "distance"), ("xbd_distance_loss", "xbd_distance")):
+                if timing.get(key) is not None:
+                    row[f"train_{key}"] = f"{timing[key]:.5f}"
+                    msg += f" {name}_loss={timing[key]:.4f}"
 
         if epoch % cfg.val_every == 0 or epoch == epochs:
             m = evaluate(model, val_loader, device, forward_fn, cfg.num_classes,
