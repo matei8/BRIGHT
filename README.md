@@ -1,332 +1,252 @@
-# BRIGHT Baseline — U-Net (Variant A)
+# BRIGHT – Variant C: Cross-Attention Fusion Network
 
-Clean, from-our-own-code implementation of the early-fusion U-Net baseline for
-multimodal building-damage segmentation on the **BRIGHT** dataset (pre-event optical
-RGB + post-event SAR → per-pixel `background / intact / damaged / destroyed`). This is
-the reference every later experiment is measured against:
+## 1. Overview
 
-| ID | Change | Why |
-|----|--------|-----|
-| **A (current stage)** | U-Net, early 4-channel fusion | reference point |
-| B | two-stream encoders (optical / SAR) + concat fusion | the two sensors look very different |
-| C | cross-attention fusion | SAR doesn't align pixel-perfectly with optical |
-| D | decoupled localization + damage heads | best benchmark models do this |
-| E4 | class-weighted loss for "Damaged" | minority class, baseline's weakest (~39% IoU) |
-| E5 | encoder initialization (scratch vs pretrained) | ImageNet should help optical, little for SAR |
-| E6 | cross-event transfer | zero-shot mIoU is <40% for every benchmark model |
+Variant C explores a cross-attention-based multimodal fusion strategy for building damage assessment using the BRIGHT dataset.
 
-## Setup (each person, once per machine)
+The model combines:
+- Pre-disaster optical satellite imagery (RGB).
+- Post-disaster Synthetic Aperture Radar (SAR) imagery.
 
-**1. Python environment**: Python **≥ 3.11** (the config loader uses `tomllib`).
+The objective is to investigate whether cross-attention can improve the interaction between optical and SAR representations, particularly for identifying damaged and destroyed buildings.
+
+## 2. Architecture
+
+Variant C is based on a two-stream U-Net architecture with bidirectional window-based cross-attention.
+
+### Main components
+
+1. **Optical Encoder**
+   - Processes the three-channel optical input.
+   - Extracts visual and structural building information.
+
+2. **SAR Encoder**
+   - Processes the single-channel SAR input.
+   - Extracts information relevant to structural changes and damage.
+
+3. **Cross-Attention Fusion**
+   - Applied at the deeper encoder levels.
+   - Uses bidirectional attention between optical and SAR feature maps.
+   - Allows each modality to incorporate information from the other modality.
+
+4. **Shared U-Net Decoder**
+   - Receives concatenated features from the encoder levels.
+   - Produces a four-class semantic segmentation map.
+
+### Cross-attention mechanism
+
+Cross-attention is applied at encoder levels 4 and 5, using window-based attention with a window size of 8.
+
+At each selected level:
+- Optical features act as queries attending to SAR features.
+- SAR features act as queries attending to optical features.
+- The attention outputs are combined with their original features through residual connections.
+- The refined features are concatenated and passed to the shared decoder.
+
+At the first three encoder levels, the original feature concatenation strategy is retained.
+
+## 3. Model Configuration
+
+| Parameter | Value |
+|---|---|
+| Architecture | Cross-Attention Fusion Network |
+| Optical input channels | 3 |
+| SAR input channels | 1 |
+| Encoder channels | 48, 96, 192, 384, 768 |
+| Attention levels | 4 and 5 |
+| Attention type | Bidirectional window-based |
+| Window size | 8 |
+| Number of classes | 4 |
+| Total parameters | 36,922,900 |
+
+## 4. Dataset
+
+The model uses the official BRIGHT `standard_ML` split.
+
+- 4,246 paired image tiles.
+- 2,918 training tiles.
+- 450 validation tiles.
+- Remaining tiles reserved for testing.
+
+Expected directory structure:
+
+```text
+BRIGHT/
+├── pre-event/
+├── post-event/
+├── target/
+└── splits/
+    └── standard_ML/
+        ├── train_set.txt
+        ├── val_set.txt
+        └── test_set.txt
+```
+
+The dataset must be downloaded separately.
+
+## 5. Training Configuration
+
+The full training configuration is defined in `config/baseline.toml` and `config/env/cluster.toml`.
+
+| Parameter | Value |
+|---|---|
+| Model | cross_attention |
+| Random seed | 42 |
+| Training samples | 800,000 |
+| Batch size | 16 |
+| Crop size | 640 × 640 |
+| Optimizer | AdamW |
+| Learning rate | 1e-4 |
+| Weight decay | 5e-3 |
+| Loss | Cross-Entropy + 0.75 × Lovasz-Softmax |
+| Mixed precision | BF16 |
+| Hardware | NVIDIA A100 80GB |
+| Validation frequency | Every 10 epochs |
+
+The full schedule corresponds to approximately 275 epochs and 50,050 training steps.
+
+## 6. Model Testing
+
+The architecture can be tested using:
 
 ```bash
-conda create -n bright python=3.12 -y
-conda activate bright
-# install the torch build matching your CUDA, e.g. CUDA 12.4:
-pip install torch torchvision --index-url https://download.pytorch.org/whl/cu124
-pip install -r requirements.txt
+python scripts/test_model_c.py
 ```
 
-**2. Point the code at the data**: the folder holding `pre-event/ post-event/ target/`
-(4,246 `.tif`s each). Paths are personal, so they are **not** stored in git; set
-`BRIGHT_DATA_ROOT` instead:
+The test verifies:
+- Model initialization.
+- Forward propagation.
+- Output shape.
+- Numerical stability.
+- Loss computation.
+- Backpropagation.
+- Gradient validity.
+
+Expected output:
+
+```text
+Device: cuda
+Output shape: (2, 4, 64, 64)
+Output finite: True
+Gradients finite: True
+Parameters: 36,922,900
+VARIANT C TEST PASSED
+```
+
+The architecture was successfully tested on:
+- CPU.
+- Google Colab NVIDIA Tesla T4.
+- Politehnica GPU cluster NVIDIA A100 80GB.
+
+## 7. Training on the GPU Cluster
+
+The training job is submitted from the repository root:
 
 ```bash
-# Linux / macOS, stored in the conda env (applied on every `conda activate bright`):
-conda env config vars set BRIGHT_DATA_ROOT=/path/to/BRIGHT_DATASET
-conda activate bright
-
-# Windows (then open a new terminal):
-setx BRIGHT_DATA_ROOT "D:\path\to\BRIGHT_DATASET"
+sbatch -p dgxa100 cluster/train.slurm \
+    cross_attention_c_seed42 \
+    --set train.model=cross_attention
 ```
 
-Or keep the data at `../dataset/BRIGHT` (next to the repo), which is the default. A wrong path
-fails immediately with a message listing what is missing.
+The training script supports checkpoint resumption.
 
-**3. Smoke test** (~3 min on a small GPU; checks the whole pipeline; numbers are meaningless):
+To resume an interrupted experiment, submit the same command again. The SLURM script automatically uses `--resume` and loads the latest checkpoint.
+
+Monitor the job:
 
 ```bash
-python scripts/train.py --env local --run-name smoke
+squeue -u $USER
 ```
 
-## Configuration: one codebase, any machine
-
-Settings are layered; later layers win:
-
-| # | Layer | What goes there |
-|---|-------|-----------------|
-| 1 | `config/baseline.toml` | **The experiment**: data, normalization, crop, splits, training recipe. Same on every machine. |
-| 2 | `config/env/<profile>.toml` | **Machine-specific only**: batch size, workers, precision, eval windowing, smoke-test length. |
-| 3 | `$BRIGHT_DATA_ROOT` | Your data path. |
-| 4 | `--set key=value` | One-off overrides, e.g. `--set train.learning_rate=3e-4` (the old `--epochs`, `--batch-size`, ... flags still work and map to these). |
-
-| | base (official recipe) | `local` (smoke test, small GPU) | `cluster` (A100 / H100) |
-|---|---|---|---|
-| crop | 640 | 512 | 640 |
-| batch | 16 | 2 | 16 |
-| schedule | `max_samples = 800000` → 275 epochs ≈ 50k steps (= official `--max_iters`) | 2 epochs × 50 steps | 800k samples |
-| validation | every 10 epochs, full 1024 tiles | every epoch, 20 tiles, 512 windows | every 10 epochs, full 1024 tiles |
-| precision | fp16 | fp32 | bf16 |
-| workers | 4 | 4 | 16 |
-
-The schedule is in **samples**, like the official `--max_iters` (which counts samples, not
-steps): `epochs = ceil(max_samples / samples_per_epoch)`, so changing the batch size never
-silently shortens training. Set `train.max_samples = 0` to use `train.epochs` instead.
-
-**Your own profile.** If your GPU needs different settings, create `config/env/<name>.toml`
-with *only* the keys you change and use `--env <name>`:
-
-```toml
-# config/env/matei.toml
-[train]
-train_batch_size = 4
-[runtime]
-amp = "fp16"
-num_workers = 0   # Windows
-```
-
-**Rules**
-
-- Profiles and `--set` may only change keys that **exist in `baseline.toml`**: a typo
-  (`train.learning_rat`) raises an error instead of being silently ignored.
-- **Only cluster runs are reported.** `local` changes crop/batch/schedule, so its numbers are
-  meaningless; it exists to catch bugs before spending cluster time.
-- Never put experiment choices (normalization, crop, recipe) in a personal profile; change
-  them in `baseline.toml`, in a commit everyone sees.
-
-## Training and evaluation
+Monitor training logs:
 
 ```bash
-python scripts/train.py --env local --run-name smoke                  # smoke test
-python scripts/train.py --env cluster --run-name unet_a_s42           # full official schedule
-python scripts/train.py --env cluster --run-name unet_a_s42 --resume  # continue an interrupted run
-python scripts/evaluate.py --env cluster --run unet_a_s42 --split test [--ckpt last] [--save-preds]
+tail -f slurm-bright-<JOB_ID>.out
 ```
 
-| output | content |
-|------|---------|
-| `results/<run>/run_config.json` | resolved config (all layers), schedule, git commit, GPU/torch versions: *what actually ran* |
-| `results/<run>/metrics.csv` | per epoch: train loss, samples/s, `data_wait_frac` (high = data loading is the bottleneck), val metrics |
-| `results/<run>/eval_<split>_<ckpt>.json` | full report: overall, **event-level mIoU**, per-event, per-disaster-type, confusion matrix |
-| `checkpoints/<run>/best.pth`, `last.pth` | best-on-val weights / full resumable state (incl. RNG) |
+## 8. Checkpoints and Experiment Tracking
 
-An existing run is never overwritten: without `--resume`, `train.py` refuses to start if
-`checkpoints/<run>/last.pth` exists. Ctrl+C / SIGTERM stops cleanly (exit code 3); `last.pth`
-keeps the last completed epoch.
+Training outputs are stored in:
 
-Metrics follow the official repo (ported code, checked numerically against it): set-level
-**mIoU** (main), **event-level mIoU** (mean over the 14 events), **F1_loc**, **F1_clf**, OA,
-per-class IoU. Model selection uses **val only**; test is evaluated once at the end.
-
-## Running on the cluster (fep, A100 / H100)
-
-One-time setup on fep:
-
-```bash
-git clone git@github.com:matei8/BRIGHT.git && cd BRIGHT     # then: git checkout <branch>
-# container (Python 3.11 + torch 2.5.1/CUDA 12.4); build on a node, or build locally and rsync:
-srun -A student -p haswell --cpus-per-task=8 --mem=16G --time=01:00:00 --pty bash   # CPU node
-apptainer build --fakeroot --ignore-fakeroot-command ~/bright.sif cluster/bright.def
-apptainer test ~/bright.sif     # -> python ok, torch 2.5.1+cu124
-exit
-# in ~/.bashrc:
-export BRIGHT_DATA_ROOT=/path/on/cluster/to/BRIGHT_DATASET   # holds pre-event/ post-event/ target/
-export BRIGHT_SIF=~/bright.sif
+```text
+checkpoints/cross_attention_c_seed42/
+├── best.pth
+└── last.pth
 ```
 
-Submit **from the repo root**:
+- `best.pth`: model checkpoint with the highest validation mIoU.
+- `last.pth`: latest completed training state, including optimizer and training progress.
 
-```bash
-sbatch cluster/train.slurm unet_a_s42                          # H100 (default partition dgxh100)
-sbatch -p dgxa100 cluster/train.slurm unet_a_s42               # A100
-sbatch cluster/train.slurm unet_a_s43 --set train.seed=43      # another seed
-sbatch cluster/train.slurm unet_a_fp32 --set runtime.amp=none  # fp32 control run
-sbatch cluster/train.slurm unet_b_s42 --set train.model=two_stream   # variant B, same recipe
-squeue -u $USER;  tail -f slurm-bright-<jobid>.out
+Experiment metrics are stored in:
+
+```text
+results/cross_attention_c_seed42/
+├── metrics.csv
+└── run_config.json
 ```
 
-The job copies the 21 GB dataset to node-local disk if there is room (otherwise reads the
-shared copy), trains with `--env cluster --resume`, then evaluates `best.pth` on val and test.
-The job asks for 6 h (the `student` account allows at most 12 h per job; a full run on an H100
-is ~2 h, on an A100 more). Near the limit, SLURM's early SIGTERM makes training stop cleanly and the job
-**resubmits itself**; the new job resumes.
+The CSV file records training loss and validation metrics, including:
+- Validation mIoU.
+- Event mIoU.
+- Per-class IoU.
+- Localization F1.
+- Classification F1.
+- Overall Accuracy.
 
-Always `git pull` and commit before submitting: `run_config.json` records the commit, and a
-run from uncommitted code prints a warning because it can't be traced back.
+## 9. Preliminary Results
 
-## Decision: build it here, mirroring the official repo
+The following values represent the best validation checkpoint observed during the current training run.
 
-> **Build our own clean U-Net in this `codebase/`, implementing the exact
-> architecture and training recipe used in the official BRIGHT repo (which *is* the
-> paper's U-Net) — rather than running the repo's research scripts in place, or
-> inventing a different U-Net.** Train on the **local GPU** with a
-> **reduced schedule**, using a **4-channel early-fusion input** (optical RGB + a single
-> SAR band).
+| Metric | Value |
+|---|---:|
+| Best validation mIoU | **67.28** |
+| Event mIoU | **50.14** |
+| Intact IoU | **72.89** |
+| Damaged IoU | **39.29** |
+| Destroyed IoU | **60.73** |
+| Localization F1 | 88.56 |
+| Classification F1 | 73.32 |
+| Overall Accuracy | 95.60 |
 
-**Why not just run the repo.** `ProjectBaseline/BRIGHT/bda_benchmark/script/standard_ML/train_UNet.py`
-is research-grade: hardcoded paths, hardcoded `.cuda()`, an 800k-iteration schedule,
-val/test interleaved in the train loop, no seeding or clean checkpointing. It's a poor
-base to grow variants B–E from, and it ships **no pretrained weights**
-(`saved_weights/`, `model_checkpoints/` are empty), so the baseline must be trained
-regardless.
+Best validation checkpoint: epoch 240.
 
-**Why not reinvent from scratch.** The repo's model, loss, and metrics are exactly what
-the paper's published numbers are measured against. We mirror the architecture faithfully
-and **port the generic components verbatim** (Lovász loss, `Evaluator` metrics) rather
-than risk subtle numeric drift that would contaminate the later "one change at a time"
-comparisons.
+**Note:** These are preliminary validation results. The full training run and final test-set evaluation must be completed before reporting final performance.
 
-**Honesty note on the published number.** The published U-Net row (64.94 set-level mIoU)
-used a **6-channel** input (RGB + SAR replicated to 3 channels) and the full schedule. We
-build the **4-channel** design the paper *describes* (RGB + 1 SAR), on a reduced schedule,
-so our number will not match 64.94. Treat **64.94 as the external anchor we cite**, and
-**our 4-channel U-Net as the internal control** for B–E under one identical harness.
+## 10. Research Motivation
 
-## Project layout
+Variant C investigates whether explicit cross-modal feature interaction can improve multimodal damage assessment compared with simple feature concatenation.
 
-Classic ML-project structure: configuration, library code, model architecture, runnable
-scripts, and per-run outputs each get their own place.
+The preliminary validation results indicate promising improvements, particularly for the destroyed class.
 
-```
-codebase/
-  config/
-    baseline.toml            # experiment: data, norm stats, splits, training recipe
-    env/{local,cluster}.toml # machine profiles layered on top (see Configuration)
-  src/                       # importable library code
-    dataset.py               # BrightDataset: 4-ch (optical 3 + SAR 1), official split
-    transforms.py            # channel-aware normalize + crop/flip/rot (from imutils)
-    losses.py                # CE + Lovász-softmax (ported verbatim)
-    metrics.py               # Evaluator: loc(2) / clf(4) / total(4) (ported verbatim)
-    engine.py                # shared train-epoch + evaluate() loop (reused by B–E)
-    utils.py                 # seed, device, logging, run-dir + checkpoint helpers
-  architecture/
-    __init__.py              # build_model(cfg): picks the model from train.model
-    unet.py                  # UNet(in_channels=4, num_classes=4) — variant A (train.model = "unet")
-    two_stream.py            # two encoders, per-level concat fusion — variant B (train.model = "two_stream")
-  scripts/
-    eda.py                   # EDA phase  → results/eda/
-    preprocess.py            # compute optical+SAR norm stats [+ optional --precrop cache]
-    train.py                 # training + in-loop validation, save best checkpoint
-    evaluate.py              # load checkpoint → full metric suite on val/test + error analysis
-  splits/standard_ML/        # official train/val/test name lists (copied from the repo)
-  results/
-    <run>/                   # config snapshot, metrics.csv, training curves, predictions
-    eda/                     # EDA deliverable: plots + stats.json + summary.md
-  checkpoints/
-    <run>/                   # best.pth, last.pth
-  requirements.txt
-  README.md                  # this file
+Further evaluation will investigate:
+- Generalization to unseen disaster events.
+- Final test-set performance.
+- Comparison with the early-fusion and two-stream baselines.
+- The effect of cross-attention on individual damage classes.
+- Parameter count and computational cost.
+
+## 11. Branch Information
+
+Git branch:
+
+```text
+variant-c-cross-attention
 ```
 
-**Design notes.** `src/` is the reusable library (data **and** the small shared
-loss/metrics/engine/utils pieces that B–E will inherit). `scripts/` are thin entry
-points. `architecture/` holds only model definitions — the one file that changes between
-variants. Each run writes its weights to `checkpoints/<run>/` and everything else
-(config snapshot, metric CSV, curves, predicted maps) to `results/<run>/`, so runs are
-self-documenting and reproducible.
+Architecture implementation:
 
-## Current state (verified)
+```text
+architecture/cross_attention.py
+```
 
-- **Data is ready.** `../dataset/BRIGHT/{pre-event,post-event,target}` each hold 4,246
-  `.tif`s. Pre-event optical tiles are `(1024,1024,3)` uint8; post-event SAR tiles are
-  `(1024,1024)` single-band uint8; target tiles hold labels `{0,1,2,3}` (255 = ignore).
-- **Official split** (use as-is, do **not** re-split): `splits/standard_ML/{train,val,test}_set.txt`
-  = **2918 / 450 / 878** (sums to 4246; 7:1:2 per event, then merged).
-- **Reference code ported from** `../../ProjectBaseline/BRIGHT/bda_benchmark/`:
-  `model/UNet.py`, `util_func/lovasz_loss.py`, `util_func/metrics.py`,
-  `dataset/make_data_loader.py`, `dataset/imutils.py`.
-- **Recipe to match:** AdamW, lr `1e-4`, weight decay `5e-3`; loss
-  `CE + 0.75·Lovász-softmax`; augmentations random crop / fliplr / flipud / rot90;
-  optical normalized with ImageNet mean/std, SAR with its own stats.
-- **Environment caveat (Windows).** `import torch` aborts with
-  `OMP: Error #15 … libiomp5md.dll already initialized` unless
-  `KMP_DUPLICATE_LIB_OK=TRUE` is set first. Every entry script sets
-  `os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")` before importing torch.
+Model registration:
 
-## The 4-channel changes (vs. the 6-channel repo)
+```text
+architecture/__init__.py
+```
 
-- **`architecture/unet.py`** — verbatim architecture (ConvBlock = ×2 conv-BN-ReLU;
-  5-level encoder 64→1024; transpose-conv decoder with skip concats; 1×1 head). **Only
-  change: `in_channels=4`.** Input H,W must be divisible by 16 (512 and 1024 both fine).
-- **`src/dataset.py`** — mirror `MultimodalDamageAssessmentDatset`, but keep SAR as a
-  single channel: **drop `np.stack((post_img,)*3)`**, expand to `(H,W,1)`. Return
-  `optical (3,H,W)`, `sar (1,H,W)`, `loc_label`, `clf_label`, `name`; the model input is
-  `torch.cat([optical, sar], dim=1)` → 4 channels. `loc_label` maps classes 2,3 → 1.
-- **`src/transforms.py`** — `normalize_img` keeps ImageNet mean/std for the 3 optical
-  channels and adds a **separate SAR normalization** (SAR mean/std from `preprocess.py`);
-  `random_crop` padding is made channel-aware (per-image channel count instead of a
-  hardcoded 3); flips/rotations are channel-agnostic, ported as-is.
-- **`src/losses.py`** — `loss = CE(ignore_index=255) + 0.75·lovasz_softmax(softmax(logits), label, ignore=255)`.
-  (We add `ignore_index=255` to CE, which the repo's U-Net path omitted — safe and
-  correct — and fix the `classes is 'present'` identity check that warns on Python 3.13.)
-- **`src/metrics.py`** — `Evaluator` ported verbatim; three-evaluator pattern
-  (`loc` 2-class, `clf` 4-class damage-region, `total` 4-class).
+Model test:
 
-## Cropping
-
-Training crops 1024 tiles to **640** patches (official recipe; `local` profile uses 512) **on the fly** (random crop per sample each
-epoch), matching the repo recipe — this keeps the informative-region oversampling
-(`cat_max_ratio`) and full augmentation variety. `scripts/preprocess.py --precrop` can
-instead cache fixed 512 patches to disk as an opt-in speed lever (config flag selects the
-source); default is on-the-fly.
-
-## EDA phase (`scripts/eda.py` → `results/eda/`)
-
-A written deliverable (dataset statistics and characteristics analysis). Outputs PNG
-plots + `stats.json` (machine-readable, including the normalization constants) +
-`summary.md` (tables for the paper). Four analysis bundles:
-
-1. **Integrity + class balance** — split counts (2918/450/878); every name has
-   pre+post+target; splits disjoint; labels ⊆ `{0,1,2,3,255}`; all tiles 1024². Pixel
-   class distribution reproducing the reported **82.8% intact / 10.7% damaged / 6.5%
-   destroyed** building split and **~7:1** background:building. Tile-level composition
-   (% of tiles containing each class, % with any damage, damage-ratio histogram).
-2. **Event / disaster breakdown** — parse event prefixes → tiles per event × split;
-   confirm 14 events / 23 regions; highlight the size imbalance (e.g. Turkey earthquake
-   ~1114 tiles vs Hawaii wildfire ~65) that motivates the **event-level mIoU** metric;
-   per-event class breakdown (which events lack damaged/destroyed).
-3. **Image + normalization stats** — optical per-channel mean/std (vs ImageNet); **SAR
-   mean/std** (feeds `config/baseline.toml`); intensity histograms; nodata / all-black
-   tile check; inverse- and median-frequency class weights as candidates for the E4
-   targeted-loss experiment.
-4. **Qualitative overlays + SAR signal** — `pre-optical | post-SAR | target` panels for a
-   few tiles per disaster type (co-registration & modality sanity); SAR-intensity
-   distribution by damage class (motivates multimodal fusion B/C).
-
-## Evaluation
-
-`scripts/evaluate.py --split {val,test} --run <name>` loads a checkpoint and reports the
-full metric suite: **set-level mIoU** (main metric), **event-level mIoU** (averaged over
-the 14 events), **F1_loc** (building vs background), **F1_clf** (damage classification),
-**OA** (sanity only), and **per-class IoU**. Training (`train.py`) validates in-loop to
-select `best.pth`; `evaluate.py` produces the final numbers and error analysis
-(per-class, per-disaster-type, confusion matrices, predicted vs reference maps).
-
-## Build order
-
-1. Scaffold dirs + `requirements.txt` (incl. matplotlib); KMP env guard in entry scripts.
-2. Port `architecture/unet.py`, `src/{losses,metrics,transforms,dataset,utils,engine}.py`.
-3. `scripts/preprocess.py` → compute and save optical/SAR normalization stats into config.
-4. `scripts/eda.py` → the four bundles → `results/eda/`.
-5. `config/baseline.toml` → reduced schedule, batch/crop, seed, flags.
-6. `scripts/train.py`, `scripts/evaluate.py`.
-
-## Verification
-
-1. **EDA** runs end-to-end, reproduces the published class percentages, writes stats+plots.
-2. **Smoke.** One train batch → `optical (B,3,512,512)`, `sar (B,1,512,512)`, concat
-   `(B,4,512,512)`; one forward+backward on the GPU fits memory at the chosen batch (drop
-   to 4 if OOM).
-3. **Short run** (~a few hundred iters): loss decreases, val loop runs, `best.pth` is
-   written, metrics print.
-4. **Full reduced-schedule run → baseline numbers.** Report set-level mIoU, per-class IoU,
-   F1_loc, F1_clf, OA on test. Expect **below 64.94** (reduced schedule + 4-ch) with
-   **"Damaged" the lowest-IoU class**, and event-level mIoU well below set-level —
-   replicating the documented failures the later experiments target.
-5. **Reproducibility.** Fixed seed → stable numbers across reruns; config + seed recorded
-   with each run so B–E run under an identical harness.
-
-## Carried forward
-
-The same harness (`src/` + `config/` + `scripts/`) is the foundation for variants **B–E**
-— only `architecture/` and the fusion/input wiring change later.
+```text
+scripts/test_model_c.py
+```
