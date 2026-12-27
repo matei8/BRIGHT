@@ -1,252 +1,430 @@
-# BRIGHT – Variant C: Cross-Attention Fusion Network
+# Variant C – Dual-Encoder U-Net with Bidirectional Cross-Attention
 
 ## 1. Overview
 
-Variant C explores a cross-attention-based multimodal fusion strategy for building damage assessment using the BRIGHT dataset.
+Variant C is a multimodal deep learning architecture developed for building damage assessment using the BRIGHT dataset.
 
-The model combines:
-- Pre-disaster optical satellite imagery (RGB).
-- Post-disaster Synthetic Aperture Radar (SAR) imagery.
+The task is to identify buildings and classify their damage levels by combining two complementary remote sensing modalities:
 
-The objective is to investigate whether cross-attention can improve the interaction between optical and SAR representations, particularly for identifying damaged and destroyed buildings.
+- **Pre-disaster optical imagery:** RGB images containing visual and structural information about buildings before a disaster.
+- **Post-disaster SAR imagery:** Synthetic Aperture Radar images providing information about changes and damage after a disaster.
 
-## 2. Architecture
+The model performs semantic segmentation into four classes:
 
-Variant C is based on a two-stream U-Net architecture with bidirectional window-based cross-attention.
+1. Background
+2. Intact buildings
+3. Damaged buildings
+4. Destroyed buildings
 
-### Main components
+The main objective of Variant C is to improve multimodal feature interaction by introducing bidirectional cross-attention between the optical and SAR branches at deeper encoder levels.
 
-1. **Optical Encoder**
-   - Processes the three-channel optical input.
-   - Extracts visual and structural building information.
+Unlike simple feature concatenation, cross-attention allows each modality to selectively use information from the other modality.
 
-2. **SAR Encoder**
-   - Processes the single-channel SAR input.
-   - Extracts information relevant to structural changes and damage.
+---
 
-3. **Cross-Attention Fusion**
-   - Applied at the deeper encoder levels.
-   - Uses bidirectional attention between optical and SAR feature maps.
-   - Allows each modality to incorporate information from the other modality.
+## 2. Dataset
 
-4. **Shared U-Net Decoder**
-   - Receives concatenated features from the encoder levels.
-   - Produces a four-class semantic segmentation map.
+The experiments use the BRIGHT dataset.
 
-### Cross-attention mechanism
+| Dataset split | Number of tiles |
+|---|---:|
+| Training | 2,918 |
+| Validation | 450 |
+| Test | 878 |
+| Total | 4,246 |
 
-Cross-attention is applied at encoder levels 4 and 5, using window-based attention with a window size of 8.
+Each sample consists of:
+- A pre-disaster optical RGB image.
+- A post-disaster SAR image.
+- A corresponding semantic segmentation mask.
 
-At each selected level:
-- Optical features act as queries attending to SAR features.
-- SAR features act as queries attending to optical features.
-- The attention outputs are combined with their original features through residual connections.
-- The refined features are concatenated and passed to the shared decoder.
+The dataset covers 14 disaster events and 23 geographical regions.
 
-At the first three encoder levels, the original feature concatenation strategy is retained.
+The official train, validation and test splits are used throughout the experiments.
 
-## 3. Model Configuration
+---
 
-| Parameter | Value |
+## 3. Model Architecture
+
+Variant C follows a dual-encoder U-Net architecture with multimodal feature fusion.
+
+The model contains three main components:
+
+1. Separate optical and SAR encoders.
+2. Multimodal feature fusion using concatenation and bidirectional cross-attention.
+3. A shared U-Net decoder.
+
+### 3.1. Dual Encoders
+
+The model uses two separate encoder branches:
+
+- **Optical encoder:** processes the three-channel RGB input.
+- **SAR encoder:** processes the SAR input independently.
+
+Each encoder extracts hierarchical features at multiple spatial resolutions.
+
+Using separate encoders allows each modality to learn its own representations before the features are combined.
+
+This is important because optical and SAR imagery have different characteristics:
+
+- Optical images provide visible structural and contextual information.
+- SAR images provide complementary information about surface changes and damage.
+
+### 3.2. Early and Intermediate Feature Fusion
+
+At the first three encoder levels, features from the two modalities are combined using channel-wise concatenation.
+
+The operation can be represented as:
+
+\[
+F_{\text{fused}} =
+\operatorname{Concat}(F_{\text{optical}},F_{\text{SAR}})
+\]
+
+This approach preserves information from both modalities while keeping the initial fusion mechanism relatively simple.
+
+### 3.3. Bidirectional Cross-Attention
+
+The main architectural contribution of Variant C is the use of bidirectional window-based cross-attention at the two deepest encoder levels (levels 4 and 5).
+
+At these levels, the model has access to more abstract and semantically meaningful representations.
+
+Instead of independently processing the two modalities or simply concatenating their features, cross-attention allows one modality to attend to features from the other modality.
+
+The attention mechanism is applied in both directions:
+
+**Optical-to-SAR attention**
+
+Optical features provide queries, while SAR features provide keys and values:
+
+\[
+Q_o = F_oW_Q,\quad
+K_s = F_sW_K,\quad
+V_s = F_sW_V
+\]
+
+\[
+A_{o\leftarrow s} =
+\operatorname{Softmax}
+\left(
+\frac{Q_oK_s^T}{\sqrt{d}}
+\right)V_s
+\]
+
+This allows optical representations to incorporate relevant information from SAR features.
+
+**SAR-to-optical attention**
+
+The reverse interaction is also performed:
+
+\[
+Q_s = F_sW_Q,\quad
+K_o = F_oW_K,\quad
+V_o = F_oW_V
+\]
+
+\[
+A_{s\leftarrow o} =
+\operatorname{Softmax}
+\left(
+\frac{Q_sK_o^T}{\sqrt{d}}
+\right)V_o
+\]
+
+This allows SAR representations to incorporate relevant information from optical features.
+
+The two attention directions enable complementary information exchange between the modalities.
+
+### 3.4. Window-Based Attention
+
+Cross-attention is implemented using local windows rather than computing attention globally over the entire feature map.
+
+The window size used is:
+
+\[
+8 \times 8
+\]
+
+Window-based attention reduces computational complexity and memory consumption compared with global attention.
+
+It also allows the model to focus on local spatial relationships between optical and SAR features.
+
+### 3.5. Shared U-Net Decoder
+
+After multimodal feature fusion, the resulting representations are processed by a shared U-Net decoder.
+
+The decoder progressively restores spatial resolution using hierarchical features and skip connections.
+
+The final prediction is a four-class semantic segmentation map.
+
+### 3.6. Model Complexity
+
+| Property | Value |
 |---|---|
-| Architecture | Cross-Attention Fusion Network |
-| Optical input channels | 3 |
-| SAR input channels | 1 |
-| Encoder channels | 48, 96, 192, 384, 768 |
-| Attention levels | 4 and 5 |
-| Attention type | Bidirectional window-based |
-| Window size | 8 |
-| Number of classes | 4 |
+| Architecture | Dual-Encoder U-Net |
+| Modalities | Optical RGB + SAR |
+| Encoder branches | 2 |
+| Fusion at levels 1–3 | Feature concatenation |
+| Fusion at levels 4–5 | Bidirectional window cross-attention |
+| Attention window size | 8 × 8 |
+| Decoder | Shared U-Net decoder |
+| Output classes | 4 |
 | Total parameters | 36,922,900 |
 
-## 4. Dataset
+---
 
-The model uses the official BRIGHT `standard_ML` split.
+## 4. Training Methodology
 
-- 4,246 paired image tiles.
-- 2,918 training tiles.
-- 450 validation tiles.
-- Remaining tiles reserved for testing.
+Both experiments use the same architecture and training configuration. Only the random seed changes.
 
-Expected directory structure:
+### 4.1. Loss Function
 
-```text
-BRIGHT/
-├── pre-event/
-├── post-event/
-├── target/
-└── splits/
-    └── standard_ML/
-        ├── train_set.txt
-        ├── val_set.txt
-        └── test_set.txt
-```
+The model is trained using a combination of Cross-Entropy Loss and Lovasz-Softmax Loss:
 
-The dataset must be downloaded separately.
+\[
+L_{\text{total}} =
+L_{\text{CE}} + 0.75L_{\text{Lovasz}}
+\]
 
-## 5. Training Configuration
+**Cross-Entropy Loss**
 
-The full training configuration is defined in `config/baseline.toml` and `config/env/cluster.toml`.
+Cross-Entropy provides pixel-level classification supervision and encourages correct class predictions.
+
+**Lovasz-Softmax Loss**
+
+Lovasz-Softmax is used to optimize a surrogate of the Intersection over Union (IoU) metric.
+
+Combining the two losses supports both pixel-wise classification and segmentation overlap optimization.
+
+### 4.2. Optimizer
+
+AdamW is used for model optimization.
 
 | Parameter | Value |
-|---|---|
-| Model | cross_attention |
-| Random seed | 42 |
-| Training samples | 800,000 |
+|---|---:|
+| Optimizer | AdamW |
+| Learning rate | 0.0001 |
+| Weight decay | 0.005 |
 | Batch size | 16 |
 | Crop size | 640 × 640 |
-| Optimizer | AdamW |
-| Learning rate | 1e-4 |
-| Weight decay | 5e-3 |
-| Loss | Cross-Entropy + 0.75 × Lovasz-Softmax |
+| Maximum epochs | 275 |
 | Mixed precision | BF16 |
-| Hardware | NVIDIA A100 80GB |
-| Validation frequency | Every 10 epochs |
+| Random seed | 42 / 43 |
 
-The full schedule corresponds to approximately 275 epochs and 50,050 training steps.
+### 4.3. Validation
 
-## 6. Model Testing
+The model is evaluated on the validation split every 10 epochs.
 
-The architecture can be tested using:
+The validation metrics include:
 
-```bash
-python scripts/test_model_c.py
-```
-
-The test verifies:
-- Model initialization.
-- Forward propagation.
-- Output shape.
-- Numerical stability.
-- Loss computation.
-- Backpropagation.
-- Gradient validity.
-
-Expected output:
-
-```text
-Device: cuda
-Output shape: (2, 4, 64, 64)
-Output finite: True
-Gradients finite: True
-Parameters: 36,922,900
-VARIANT C TEST PASSED
-```
-
-The architecture was successfully tested on:
-- CPU.
-- Google Colab NVIDIA Tesla T4.
-- Politehnica GPU cluster NVIDIA A100 80GB.
-
-## 7. Training on the GPU Cluster
-
-The training job is submitted from the repository root:
-
-```bash
-sbatch -p dgxa100 cluster/train.slurm \
-    cross_attention_c_seed42 \
-    --set train.model=cross_attention
-```
-
-The training script supports checkpoint resumption.
-
-To resume an interrupted experiment, submit the same command again. The SLURM script automatically uses `--resume` and loads the latest checkpoint.
-
-Monitor the job:
-
-```bash
-squeue -u $USER
-```
-
-Monitor training logs:
-
-```bash
-tail -f slurm-bright-<JOB_ID>.out
-```
-
-## 8. Checkpoints and Experiment Tracking
-
-Training outputs are stored in:
-
-```text
-checkpoints/cross_attention_c_seed42/
-├── best.pth
-└── last.pth
-```
-
-- `best.pth`: model checkpoint with the highest validation mIoU.
-- `last.pth`: latest completed training state, including optimizer and training progress.
-
-Experiment metrics are stored in:
-
-```text
-results/cross_attention_c_seed42/
-├── metrics.csv
-└── run_config.json
-```
-
-The CSV file records training loss and validation metrics, including:
-- Validation mIoU.
-- Event mIoU.
-- Per-class IoU.
+- Mean Intersection over Union (mIoU).
+- Event-level mIoU.
+- IoU for individual classes.
 - Localization F1.
 - Classification F1.
 - Overall Accuracy.
 
-## 9. Preliminary Results
+The best checkpoint is selected based on validation mIoU.
 
-The following values represent the best validation checkpoint observed during the current training run.
+The final test evaluation uses the best validation checkpoint, rather than automatically using the last training epoch.
 
-| Metric | Value |
-|---|---:|
-| Best validation mIoU | **67.28** |
-| Event mIoU | **50.14** |
-| Intact IoU | **72.89** |
-| Damaged IoU | **39.29** |
-| Destroyed IoU | **60.73** |
-| Localization F1 | 88.56 |
-| Classification F1 | 73.32 |
-| Overall Accuracy | 95.60 |
+---
 
-Best validation checkpoint: epoch 240.
+## 5. Experimental Setup
 
-**Note:** These are preliminary validation results. The full training run and final test-set evaluation must be completed before reporting final performance.
+Training was performed on the university GPU cluster.
 
-## 10. Research Motivation
+The execution environment used:
 
-Variant C investigates whether explicit cross-modal feature interaction can improve multimodal damage assessment compared with simple feature concatenation.
+| Component | Configuration |
+|---|---|
+| GPU | NVIDIA A100-SXM4-80GB |
+| GPU partition | dgxa100 |
+| Job scheduler | SLURM |
+| Container runtime | Apptainer |
+| Deep learning framework | PyTorch |
+| Precision | BF16 |
+| Environment | `bright.sif` |
 
-The preliminary validation results indicate promising improvements, particularly for the destroyed class.
+The container was used to provide a consistent software environment for training and evaluation.
 
-Further evaluation will investigate:
-- Generalization to unseen disaster events.
-- Final test-set performance.
-- Comparison with the early-fusion and two-stream baselines.
-- The effect of cross-attention on individual damage classes.
-- Parameter count and computational cost.
+The dataset was stored separately from the Git repository and accessed through the `BRIGHT_DATA_ROOT` environment variable.
 
-## 11. Branch Information
+### 5.1. Random Seed Experiments
 
-Git branch:
+Two independent runs were performed:
+
+| Experiment | Random seed | Run name |
+|---|---:|---|
+| Run 1 | 42 | `cross_attention_c_seed42` |
+| Run 2 | 43 | `cross_attention_c_seed43` |
+
+All other training parameters were kept unchanged.
+
+### 5.2. Resuming Training
+
+The seed 43 experiment reached the SLURM wall-time limit after epoch 260.
+
+The training script saved the latest checkpoint (`last.pth`), allowing training to resume without repeating the completed epochs.
+
+The experiment was manually resubmitted to the A100 partition using the same run name.
+
+Training resumed from epoch 260 and successfully completed all 275 epochs.
+
+The best checkpoint for seed 43 was selected from epoch 220.
+
+---
+
+## 6. Validation Results
+
+The best validation checkpoints were obtained at different epochs.
+
+| Metric | Seed 42 | Seed 43 |
+|---|---:|---:|
+| Best epoch | 270 | 220 |
+| Best validation mIoU | 67.47% | 66.89% |
+
+The two runs achieved similar validation performance, although seed 42 obtained a slightly higher best validation mIoU.
+
+---
+
+## 7. Test Results
+
+Both best checkpoints were evaluated on the official test split containing 878 tiles.
+
+### 7.1. Overall Performance
+
+| Metric | Seed 42 | Seed 43 | Mean |
+|---|---:|---:|---:|
+| mIoU | 65.10% | 64.83% | **64.97%** |
+| Event mIoU | 49.54% | 49.64% | **49.59%** |
+| Localization F1 | 88.43% | 87.45% | **87.94%** |
+| Classification F1 | 71.85% | 71.16% | **71.50%** |
+| Overall Accuracy | 95.48% | 95.45% | **95.47%** |
+
+### 7.2. Class-wise IoU
+
+| Class | Seed 42 | Seed 43 | Mean |
+|---|---:|---:|---:|
+| Background | 96.22% | 96.11% | **96.16%** |
+| Intact | 72.11% | 70.80% | **71.46%** |
+| Damaged | 38.31% | 39.45% | **38.88%** |
+| Destroyed | 53.75% | 52.98% | **53.37%** |
+
+### 7.3. Performance Across Random Seeds
+
+The difference in test mIoU between the two runs is approximately 0.26 percentage points.
+
+Seed 42 achieved slightly higher mIoU, localization F1 and classification F1.
+
+Seed 43 achieved a higher IoU for the damaged class.
+
+Overall Accuracy remained almost identical across both runs.
+
+These results indicate preliminary consistency across two different random initializations.
+
+However, two independent runs are not sufficient to establish strong statistical significance.
+
+---
+
+## 8. Interpretation
+
+Variant C combines optical and SAR representations using two different fusion strategies.
+
+At shallower encoder levels, feature concatenation provides a straightforward way to combine modality-specific information.
+
+At deeper levels, bidirectional cross-attention allows the two modalities to exchange more selective semantic information.
+
+The test results show:
+
+- High overall accuracy.
+- Strong building localization performance.
+- Better IoU for intact buildings than for damaged buildings.
+- More moderate performance for damaged buildings.
+- Higher IoU for destroyed buildings than for damaged buildings.
+
+The relatively low damaged-class IoU suggests that distinguishing intermediate damage from intact or destroyed buildings remains challenging.
+
+The similar test mIoU values across seeds 42 and 43 suggest that the observed performance is not strongly dependent on a single random initialization.
+
+---
+
+## 9. Output Files
+
+Each experiment has its own results and checkpoints.
+
+### Seed 42
 
 ```text
-variant-c-cross-attention
+results/cross_attention_c_seed42/
+    metrics.csv
+    eval_val_best.json
+    eval_test_best.json
+    run_config.json
+
+checkpoints/cross_attention_c_seed42/
+    best.pth
+    last.pth
 ```
 
-Architecture implementation:
+### Seed 43
 
 ```text
-architecture/cross_attention.py
+results/cross_attention_c_seed43/
+    metrics.csv
+    eval_val_best.json
+    eval_test_best.json
+    run_config.json
+    run_config_resume_e261.json
+
+checkpoints/cross_attention_c_seed43/
+    best.pth
+    last.pth
 ```
 
-Model registration:
+The `best.pth` checkpoint is used for final evaluation.
 
-```text
-architecture/__init__.py
+The `metrics.csv` file contains the training and validation history.
+
+The JSON evaluation files contain the detailed metrics, including per-class, per-event and per-disaster-type results.
+
+---
+
+## 10. Reproducibility
+
+The seed 43 experiment can be launched on the university cluster using:
+
+```bash
+export BRIGHT_DATA_ROOT="$HOME/datasets/BRIGHT"
+
+sbatch -p dgxa100 cluster/train.slurm \
+  cross_attention_c_seed43 \
+  --config config/seed43.toml \
+  --set train.model=cross_attention
 ```
 
-Model test:
+The original configuration remains available in `config/baseline.toml`, while `config/seed43.toml` contains the seed 43 configuration.
 
-```text
-scripts/test_model_c.py
-```
+For interrupted experiments, the training script supports checkpoint resumption.
+
+---
+
+## 11. Current Status
+
+Variant C has completed training and test evaluation for two independent random seeds.
+
+| Item | Status |
+|---|---|
+| Architecture implementation | Completed |
+| Cross-attention integration | Completed |
+| Model smoke tests | Passed |
+| Seed 42 training | Completed |
+| Seed 43 training | Completed |
+| Seed 43 checkpoint resumption | Completed |
+| Test evaluation – seed 42 | Completed |
+| Test evaluation – seed 43 | Completed |
+| Two-seed comparison | Completed |
+
+**Mean test mIoU across the two runs: 64.97%.**
+
+The next step is to compare Variant C with Variants A and B using their corresponding test evaluation results and the same evaluation protocol.
