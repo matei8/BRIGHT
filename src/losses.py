@@ -16,6 +16,8 @@ the CE term (the repo omitted it; labels contain 255 padding, which would otherw
 be an out-of-range target).
 """
 
+from functools import partial
+
 try:
     from itertools import ifilterfalse
 except ImportError:  # py3k
@@ -132,3 +134,30 @@ def segmentation_loss(logits, labels, ignore_index=255, lovasz_weight=0.75):
     ce = F.cross_entropy(logits, labels, ignore_index=ignore_index)
     lov = lovasz_softmax(F.softmax(logits, dim=1), labels, ignore=ignore_index)
     return ce + lovasz_weight * lov
+
+
+# --------------------------- VARIANT D OBJECTIVE ---------------------------
+
+def decoupled_loss(outputs, labels, ignore_index=255, lovasz_weight=0.75, building_weight=1.0):
+    """Damage loss + building_weight * building loss, each the same CE + Lovasz as above.
+
+    outputs: (damage logits (B,3,H,W), building logits (B,2,H,W)), see architecture/decoupled.py.
+    labels:  (B,H,W) with 0 background, 1 intact, 2 damaged, 3 destroyed, ignore_index.
+    The building loss uses all labelled pixels, the damage loss only the building pixels.
+    """
+    damage_logits, building_logits = outputs
+    valid = labels != ignore_index
+    building = torch.where(valid, (labels > 0).long(), ignore_index)
+    damage = torch.where(valid & (labels > 0), labels - 1, ignore_index)  # intact 0, damaged 1, destroyed 2
+    loss = building_weight * segmentation_loss(building_logits, building, ignore_index, lovasz_weight)
+    if (damage != ignore_index).any():
+        return loss + segmentation_loss(damage_logits, damage, ignore_index, lovasz_weight)
+    return loss + 0.0 * damage_logits.float().sum()  # no buildings in the batch: CE over 0 pixels is NaN
+
+
+def make_loss(cfg, ignore_index=255):
+    """loss_fn(model output, labels) for ``cfg.model`` (a TrainConfig)."""
+    if cfg.model.startswith("decoupled"):
+        return partial(decoupled_loss, ignore_index=ignore_index, lovasz_weight=cfg.lovasz_weight,
+                       building_weight=cfg.building_weight)
+    return partial(segmentation_loss, ignore_index=ignore_index, lovasz_weight=cfg.lovasz_weight)

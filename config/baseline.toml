@@ -33,7 +33,9 @@ test = false
 
 [train]
 run_name = "unet_baseline"
-model = "unet"         # "unet" (variant A, early fusion) | "two_stream" (variant B), see architecture/
+# "unet" (A, early fusion) | "two_stream" (B) | "cross_attention" (C) |
+# "decoupled_concat" (D on B's fusion) | "decoupled_attention" (D on C's fusion), see architecture/
+model = "unet"
 seed = 42
 epochs = 50            # used only when max_samples = 0
 # Schedule in SAMPLES, like the official --max_iters (which counts samples, not steps).
@@ -48,9 +50,25 @@ eval_limit = 0         # cap val tiles per in-loop validation (0 = all 450); fin
 learning_rate = 1e-4
 weight_decay = 5e-3
 lovasz_weight = 0.75
+building_weight = 1.0  # variant D only: loss = damage loss + building_weight * building loss
 num_classes = 4
 in_channels = 4
 val_every = 10         # validate every N epochs; best.pth = best val mIoU
+
+# Auxiliary building head on the optical encoder (variant B only). Training only, unless
+# distance_to_decoder is used. Off = plain variant A / B.
+[aux]
+building_head = false
+weight = 0.4                 # total weight of the building loss, added to the damage loss
+# Second output of the head: signed distance to the building outline (needs building_head).
+distance = false
+distance_weight = 1.0        # total weight of the distance loss (split over BRIGHT / xBD like the building loss)
+distance_to_decoder = true   # the last layer of the damage decoder reads the distance map (only if distance = true)
+# Extra optical-only batches from xBD (pre-disaster images) for the building head.
+xbd_batch_size = 0           # tiles added to every step; 0 = BRIGHT labels only
+xbd_root = "../dataset/xBD"  # holds train/ (and tier3/); override with $XBD_DATA_ROOT
+xbd_sets = ["train"]         # which xBD archives to use, e.g. ["train", "tier3"]
+xbd_exclude = ["hurricane-matthew"]  # southwest Haiti: overlaps 70 of BRIGHT's 73 haiti-earthquake tiles, incl. all 15 test tiles
 
 [runtime]
 amp = "fp16"           # "none" | "fp16" (GradScaler) | "bf16" — training only, eval stays fp32

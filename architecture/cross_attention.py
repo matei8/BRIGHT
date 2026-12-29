@@ -146,10 +146,8 @@ class CrossAttentionFusionNet(nn.Module):
         # Reuse the exact decoder structure from variant B.
         self.decoder = FusionDecoder(num_classes=num_classes)
 
-    def forward(self, optical, sar):
-        optical_features = self.optical_encoder(optical)
-        sar_features = self.sar_encoder(sar)
-
+    def fuse(self, optical_features, sar_features):
+        """Per-level features of the two encoders -> fused features for the decoder."""
         fused_features = []
 
         # Levels 1-3: ordinary concatenation, as in variant B.
@@ -178,4 +176,9 @@ class CrossAttentionFusionNet(nn.Module):
         )
         fused_features.append(torch.cat([optical_5, sar_5], dim=1))
 
-        return self.decoder(fused_features)
+        return fused_features
+
+    def forward(self, optical, sar):
+        optical_features = self.optical_encoder(optical)
+        sar_features = self.sar_encoder(sar)
+        return self.decoder(self.fuse(optical_features, sar_features))

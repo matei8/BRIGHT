@@ -30,7 +30,7 @@ from architecture import build_model  # noqa: E402
 from src.config import DataConfig, TrainConfig, load_config  # noqa: E402
 from src.dataset import BrightDataset, build_loader  # noqa: E402
 from src.engine import AMP_DTYPES, use_channels_last  # noqa: E402
-from src.losses import segmentation_loss  # noqa: E402
+from src.losses import make_loss  # noqa: E402
 from src.utils import seed_worker  # noqa: E402
 
 
@@ -56,6 +56,7 @@ def bench_loader(raw, cfg, workers_list, n_batches):
 def bench_gpu(cfg, crop, steps, variants):
     dev = torch.device("cuda")
     B = cfg.train_batch_size
+    loss_fn = make_loss(cfg)
     amp_dtype = AMP_DTYPES.get(cfg.amp)
     g = torch.Generator(device=dev).manual_seed(0)
     optical = torch.randn(B, 3, crop, crop, device=dev, generator=g)
@@ -88,7 +89,7 @@ def bench_gpu(cfg, crop, steps, variants):
         def step():
             with torch.autocast("cuda", dtype=amp_dtype, enabled=amp_dtype is not None):
                 logits = forward_fn(fwd, optical, sar)
-            loss = segmentation_loss(logits, labels, lovasz_weight=cfg.lovasz_weight)
+            loss = loss_fn(logits, labels)
             opt.zero_grad(set_to_none=True)
             loss.backward()
             opt.step()
@@ -113,7 +114,7 @@ def bench_gpu(cfg, crop, steps, variants):
         torch.cuda.synchronize()
         t1 = time.time()
         for _ in range(10):
-            segmentation_loss(logits, labels, lovasz_weight=cfg.lovasz_weight)
+            loss_fn(logits, labels)
         torch.cuda.synchronize()
         loss_ms = (time.time() - t1) / 10 * 1000
 

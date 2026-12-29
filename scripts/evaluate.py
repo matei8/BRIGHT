@@ -61,10 +61,14 @@ def main():
 
     # use the architecture the checkpoint was trained with (older checkpoints: the config's)
     saved = torch.load(ckpt_path, map_location="cpu", weights_only=False)
-    saved_model = saved.get("extra", {}).get("train", {}).get("model")
+    saved_train = saved.get("extra", {}).get("train", {})
+    saved_model = saved_train.get("model")
     if saved_model and saved_model != cfg.model:
         print(f"checkpoint was trained with model={saved_model!r}; using it (config says {cfg.model!r})")
         cfg = replace(cfg, model=saved_model)
+    cfg = replace(cfg, building_head=saved_train.get("building_head", False),
+                  distance=saved_train.get("distance", False),
+                  distance_to_decoder=saved_train.get("distance_to_decoder", True))
     del saved
     model, forward_fn = build_model(cfg)
     model = model.to(device)
